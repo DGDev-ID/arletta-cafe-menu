@@ -14,14 +14,85 @@ const emit = defineEmits<{
 
 type PaymentStatus = 'pending' | 'in_order' | 'success' | 'failed'
 
+const HINT_ESCALATION_MS = 5 * 60 * 1000
+
 const status = ref<PaymentStatus>('pending')
 const isPolling = ref(true)
 const qrDataUrl = ref<string>('')
 const isDownloading = ref(false)
 const timeLeft = ref<string>('')
+const elapsedMs = ref(0)
+const isManualChecking = ref(false)
+const checkFeedback = ref<string | null>(null)
+const isCopied = ref(false)
 
+let mountTime = Date.now()
 let intervalId: ReturnType<typeof setInterval> | null = null
-let countdownId: ReturnType<typeof setInterval> | null = null
+let tickId: ReturnType<typeof setInterval> | null = null
+let feedbackTimeoutId: ReturnType<typeof setTimeout> | null = null
+let copyTimeoutId: ReturnType<typeof setTimeout> | null = null
+
+const isExpired = computed(() => timeLeft.value === 'Kedaluwarsa')
+
+const hintConfig = computed(() => {
+  if (status.value === 'failed') {
+    return {
+      title: 'Pembayaran belum berhasil terdeteksi',
+      description:
+        'Jika saldo kamu sudah terpotong, segera konfirmasi ke kasir dengan menunjukkan ID transaksi di bawah.',
+      icon: 'pi pi-exclamation-triangle',
+      container: 'bg-amber-50 border-amber-300',
+      iconColor: 'text-amber-600',
+      titleColor: 'text-amber-900',
+      textColor: 'text-amber-800',
+      badge: 'bg-amber-100 text-amber-900 border-amber-300',
+      button: 'bg-amber-600 hover:bg-amber-700 text-white',
+    }
+  }
+
+  if (isExpired.value) {
+    return {
+      title: 'Waktu QRIS sudah habis',
+      description:
+        'Jika kamu sudah terlanjur membayar, segera konfirmasi ke kasir dengan menunjukkan ID transaksi di bawah.',
+      icon: 'pi pi-exclamation-triangle',
+      container: 'bg-amber-50 border-amber-300',
+      iconColor: 'text-amber-600',
+      titleColor: 'text-amber-900',
+      textColor: 'text-amber-800',
+      badge: 'bg-amber-100 text-amber-900 border-amber-300',
+      button: 'bg-amber-600 hover:bg-amber-700 text-white',
+    }
+  }
+
+  if (elapsedMs.value >= HINT_ESCALATION_MS) {
+    return {
+      title: 'Sudah bayar lebih dari 5 menit?',
+      description:
+        'Pembayaran belum terdeteksi otomatis. Jika saldo sudah terpotong, silakan konfirmasi ke kasir dengan menunjukkan ID transaksi di bawah.',
+      icon: 'pi pi-exclamation-triangle',
+      container: 'bg-amber-50 border-amber-300',
+      iconColor: 'text-amber-600',
+      titleColor: 'text-amber-900',
+      textColor: 'text-amber-800',
+      badge: 'bg-amber-100 text-amber-900 border-amber-300',
+      button: 'bg-amber-600 hover:bg-amber-700 text-white',
+    }
+  }
+
+  return {
+    title: 'Butuh bantuan saat bayar?',
+    description:
+      'Sudah bayar tapi lebih dari 5 menit belum terdeteksi sukses, silakan konfirmasi ke kasir dengan menunjukkan ID transaksi di bawah.',
+    icon: 'pi pi-info-circle',
+    container: 'bg-secondary-light/70 border-secondary',
+    iconColor: 'text-primary',
+    titleColor: 'text-text',
+    textColor: 'text-text-light',
+    badge: 'bg-white text-text border-secondary',
+    button: 'bg-white hover:bg-secondary/40 text-primary border border-secondary',
+  }
+})
 
 const statusConfig = computed(() => {
   const map: Record<PaymentStatus, { label: string; icon: string; color: string; bg: string }> = {
@@ -67,12 +138,16 @@ function updateCountdown() {
   const diff = new Date(props.transaction.expired_at).getTime() - Date.now()
   if (diff <= 0) {
     timeLeft.value = 'Kedaluwarsa'
-    if (countdownId) clearInterval(countdownId)
     return
   }
   const m = Math.floor(diff / 60000)
   const s = Math.floor((diff % 60000) / 1000)
   timeLeft.value = `${m}:${s.toString().padStart(2, '0')}`
+}
+
+function updateTimers() {
+  elapsedMs.value = Date.now() - mountTime
+  updateCountdown()
 }
 
 async function generateQR() {
@@ -90,7 +165,21 @@ async function generateQR() {
   }
 }
 
-async function pollStatus() {
+function showTemporaryFeedback(message: string) {
+  checkFeedback.value = message
+  if (feedbackTimeoutId) clearTimeout(feedbackTimeoutId)
+  feedbackTimeoutId = setTimeout(() => {
+    checkFeedback.value = null
+  }, 4000)
+}
+
+async function pollStatus(isManual = false) {
+  if (isManual) {
+    if (isManualChecking.value) return
+    isManualChecking.value = true
+    checkFeedback.value = null
+  }
+
   try {
     const res = await getTransactionStatus(props.transaction.transaction_id)
     if (res.success) {
@@ -102,17 +191,50 @@ async function pollStatus() {
         status.value = res.data as PaymentStatus
         if (res.data === 'failed') {
           stopPolling()
+          if (isManual) {
+            showTemporaryFeedback('Status masih gagal. Silakan konfirmasi ke kasir jika sudah bayar.')
+          }
+        } else if (isManual) {
+          showTemporaryFeedback('Pembayaran belum terdeteksi. Coba lagi sebentar atau konfirmasi ke kasir.')
         }
       }
+    } else if (isManual) {
+      showTemporaryFeedback('Status pembayaran belum berubah.')
     }
   } catch {
-    // silent fail
+    if (isManual) {
+      showTemporaryFeedback('Gagal mengecek status. Silakan coba beberapa saat lagi.')
+    }
+  } finally {
+    if (isManual) {
+      isManualChecking.value = false
+    }
+  }
+}
+
+function handleManualCheck() {
+  void pollStatus(true)
+}
+
+async function copyTransactionId() {
+  try {
+    await navigator.clipboard.writeText(String(props.transaction.transaction_id))
+    isCopied.value = true
+    if (copyTimeoutId) clearTimeout(copyTimeoutId)
+    copyTimeoutId = setTimeout(() => {
+      isCopied.value = false
+    }, 2000)
+  } catch {
+    // ignore clipboard errors
   }
 }
 
 function stopPolling() {
   isPolling.value = false
-  if (intervalId) clearInterval(intervalId)
+  if (intervalId) {
+    clearInterval(intervalId)
+    intervalId = null
+  }
 }
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -388,23 +510,26 @@ async function downloadQR() {
 }
 
 onMounted(() => {
+  mountTime = Date.now()
   generateQR()
   pollStatus()
   intervalId = setInterval(pollStatus, 3000)
-  updateCountdown()
-  countdownId = setInterval(updateCountdown, 1000)
+  updateTimers()
+  tickId = setInterval(updateTimers, 1000)
 })
 
 onUnmounted(() => {
   stopPolling()
-  if (countdownId) clearInterval(countdownId)
+  if (tickId) clearInterval(tickId)
+  if (feedbackTimeoutId) clearTimeout(feedbackTimeoutId)
+  if (copyTimeoutId) clearTimeout(copyTimeoutId)
 })
 </script>
 
 <template>
   <div class="bg-white rounded-2xl shadow-sm border border-secondary p-5 mb-4">
     <!-- Status Badge -->
-    <div :class="[statusConfig.bg, 'rounded-xl p-4 flex items-center gap-3 mb-5']">
+    <div :class="[statusConfig.bg, 'rounded-xl p-4 flex items-center gap-3 mb-4']">
       <i :class="[statusConfig.icon, statusConfig.color, 'text-2xl']"></i>
       <div>
         <p :class="[statusConfig.color, 'font-semibold text-sm']">{{ statusConfig.label }}</p>
@@ -414,12 +539,64 @@ onUnmounted(() => {
               ? 'Scan QR code untuk membayar'
               : status === 'success'
                 ? 'Terima kasih!'
-                : 'Mohon tunggu sebentar'
+                : status === 'failed'
+                  ? 'Konfirmasi ke kasir jika sudah membayar'
+                  : 'Mohon tunggu sebentar'
           }}
         </p>
       </div>
       <div v-if="isPolling" class="ml-auto shrink-0">
         <div class="w-2 h-2 rounded-full bg-yellow-400 animate-pulse"></div>
+      </div>
+    </div>
+
+    <!-- Payment Hint & Cashier Confirmation -->
+    <div
+      v-if="status !== 'success'"
+      :class="[hintConfig.container, 'rounded-xl border p-3.5 mb-5 transition-colors duration-300']"
+    >
+      <div class="flex items-start gap-2.5">
+        <i :class="[hintConfig.icon, hintConfig.iconColor, 'text-base mt-0.5 shrink-0']"></i>
+        <div class="min-w-0 flex-1">
+          <p :class="[hintConfig.titleColor, 'text-xs font-semibold']">
+            {{ hintConfig.title }}
+          </p>
+          <p :class="[hintConfig.textColor, 'text-xs leading-relaxed mt-0.5']">
+            {{ hintConfig.description }}
+          </p>
+
+          <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              @click="copyTransactionId"
+              :class="[
+                hintConfig.badge,
+                'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-mono font-semibold transition-colors cursor-pointer',
+              ]"
+              title="Salin ID Transaksi"
+            >
+              <span>ID #{{ transaction.transaction_id }}</span>
+              <i :class="isCopied ? 'pi pi-check text-green-600' : 'pi pi-copy text-[11px] opacity-70'"></i>
+            </button>
+
+            <button
+              type="button"
+              @click="handleManualCheck"
+              :disabled="isManualChecking"
+              :class="[
+                hintConfig.button,
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer',
+              ]"
+            >
+              <i :class="isManualChecking ? 'pi pi-spin pi-spinner' : 'pi pi-refresh'" class="text-[11px]"></i>
+              <span>{{ isManualChecking ? 'Mengecek...' : 'Cek Status' }}</span>
+            </button>
+          </div>
+
+          <p v-if="checkFeedback" :class="[hintConfig.textColor, 'text-[11px] mt-2 font-medium']">
+            {{ checkFeedback }}
+          </p>
+        </div>
       </div>
     </div>
 
@@ -479,6 +656,10 @@ onUnmounted(() => {
 
     <!-- Detail Transaksi -->
     <div class="flex flex-col gap-2 mb-4">
+      <div class="flex justify-between text-sm">
+        <span class="text-text-light">ID Transaksi</span>
+        <span class="font-mono font-medium text-text">#{{ transaction.transaction_id }}</span>
+      </div>
       <div class="flex justify-between text-sm">
         <span class="text-text-light">Cafe</span>
         <span class="font-medium text-text">{{ transaction.cafe_name }}</span>
